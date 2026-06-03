@@ -1,0 +1,21 @@
+services:
+  rocketsource:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    volumes:
+      - ./out:/app/out
+    command: ["python", "rocketsource_automation.py", "--out", "out/out.csv", "--log-level", "INFO"]
+
+  tests:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    volumes:
+      - ./out:/app/out
+    command: ["python", "-m", "pytest", "-q"]
+    profiles: ["test"]
