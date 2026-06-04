@@ -197,7 +197,8 @@ def process_batch_asins(asin_batch: list[str], asin_to_info: dict[str, str], ful
                 
                 # Collect all results for batch insertion
                 batch_data = []
-                success_count = 0
+                returned_asins: set[str] = set()
+                run_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 
                 with raw_results.open("r", encoding="utf-8") as f:
                     reader = csv.DictReader(f)
@@ -242,8 +243,6 @@ def process_batch_asins(asin_batch: list[str], asin_to_info: dict[str, str], ful
                                             continue
                                 return None
                             
-                            run_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
                             # Map RocketSource fields to the same column shape as sfs_Rocketsource_scan
                             db_values = {
                                 "asin": asin,
@@ -265,9 +264,41 @@ def process_batch_asins(asin_batch: list[str], asin_to_info: dict[str, str], ful
                             }
                             
                             batch_data.append(db_values)
-                            success_count += 1
+                            returned_asins.add(asin)
                             # log.info(f"✅ Prepared result: {asin}")  # Commented out to reduce verbosity
                 
+                table_cfg = _get_table_config()
+                same_table_mode = (
+                    table_cfg["source_schema"] == table_cfg["output_schema"]
+                    and table_cfg["source_table"] == table_cfg["output_table"]
+                )
+                if same_table_mode:
+                    missing_asins = [asin for asin in asin_batch if asin not in returned_asins]
+                    if missing_asins:
+                        log.warning(f"RocketSource returned no row for {len(missing_asins)} ASINs in batch {batch_id}; defaulting amazon_monthly_sold to 0")
+                        for asin in missing_asins:
+                            product_info = asin_to_info.get(asin, {})
+                            batch_data.append({
+                                "asin": asin,
+                                "status": product_info.get("status", ""),
+                                "product_title": product_info.get("product_title", ""),
+                                "ean": product_info.get("ean", ""),
+                                "image": None,
+                                "us_bb_price": None,
+                                "package_weight": None,
+                                "fba_fee": None,
+                                "referral_fee": None,
+                                "category": None,
+                                "brand": None,
+                                "variations": 0,
+                                "amazon_monthly_sold": 0,
+                                "rank_drops_30d": 0,
+                                "created_at": product_info.get("created_at") or run_timestamp,
+                                "last_updated": run_timestamp,
+                            })
+
+                success_count = len(batch_data)
+
                 # Batch insert all results at once
                 if batch_data:
                     if store_batch_results(full_output_table, batch_data):
@@ -290,35 +321,37 @@ def process_batch_asins(asin_batch: list[str], asin_to_info: dict[str, str], ful
         return 0, len(asin_batch), len(asin_batch), 0.0
 
 def store_batch_results(table_name: str, batch_data: list[dict]) -> bool:
-    """Upsert batch results in the target table using executemany."""
+    """Upsert batch results in the target table using a single staged statement."""
     db_url = os.getenv("DATABASE_URL")
     if not db_url:
         return False
+    verify_batch_upserts = os.getenv("ROCKETSOURCE_VERIFY_BATCH_UPSERTS", "false").strip().lower() in {"1", "true", "yes", "on"}
     
     try:
         with psycopg.connect(db_url, connect_timeout=10) as conn:
             conn.autocommit = False  # Ensure autocommit is False for transaction control
             with conn.cursor() as cur:
-                cur.executemany(_upsert_results_sql(table_name), batch_data)
+                persisted_target = _upsert_results_batch(cur, table_name, batch_data)
                 conn.commit()  # Explicit commit
                 
-                # Verify the current batch is now present in the target table.
+                if not verify_batch_upserts:
+                    return True
+
                 full_table_ref = _quote_table_name(table_name)
-                batch_asins = [row["asin"] for row in batch_data]
+                batch_asins = [row["asin"] for row in _dedupe_result_rows(batch_data)]
                 cur.execute(
                     f"SELECT COUNT(*) FROM {full_table_ref} WHERE asin = ANY(%s)",
                     (batch_asins,),
                 )
                 persisted_count = cur.fetchone()[0]
                 log.info(
-                    f"✅ Batch upsert verified: {persisted_count}/{len(batch_data)} batch records present"
+                    f"Batch upsert verified: {persisted_count}/{persisted_target} batch records present"
                 )
+                total_count = persisted_count
 
-                cur.execute(f"SELECT COUNT(*) FROM {full_table_ref}")
-                total_count = cur.fetchone()[0]
                 log.info(f"✅ Target table now has {total_count} total records")
                 
-                return persisted_count == len(batch_data)
+                return persisted_count == persisted_target
                 
     except Exception as e:
         log.error(f"Error storing batch results in database: {e}")
@@ -398,6 +431,98 @@ def _quote_table_name(table_name: str) -> str:
     return f'"{actual_table}"'
 
 
+RESULT_UPSERT_COLUMNS: list[tuple[str, str]] = [
+    ("asin", "TEXT"),
+    ("status", "TEXT"),
+    ("product_title", "TEXT"),
+    ("ean", "TEXT"),
+    ("image", "TEXT"),
+    ("us_bb_price", "NUMERIC"),
+    ("package_weight", "NUMERIC"),
+    ("fba_fee", "NUMERIC"),
+    ("referral_fee", "NUMERIC"),
+    ("category", "TEXT"),
+    ("brand", "TEXT"),
+    ("variations", "NUMERIC"),
+    ("amazon_monthly_sold", "NUMERIC"),
+    ("rank_drops_30d", "NUMERIC"),
+    ("created_at", "TIMESTAMP"),
+    ("last_updated", "TIMESTAMP"),
+]
+
+
+def _dedupe_result_rows(batch_data: list[dict]) -> list[dict]:
+    """Keep the last row for each ASIN so batch upserts stay deterministic."""
+    deduped: dict[str, dict] = {}
+    for row in batch_data:
+        asin = str(row.get("asin", "")).strip()
+        if not asin:
+            continue
+        deduped[asin] = row
+    return list(deduped.values())
+
+
+def _result_row_tuple(row: dict) -> tuple:
+    """Return a row ordered for batch COPY operations."""
+    return tuple(row.get(name) for name, _ in RESULT_UPSERT_COLUMNS)
+
+
+def _upsert_results_batch(cur, table_name: str, batch_data: list[dict]) -> int:
+    """Upsert a batch of results using a temp table and COPY for speed."""
+    rows = _dedupe_result_rows(batch_data)
+    if not rows:
+        return 0
+
+    full_table_ref = _quote_table_name(table_name)
+    stage_table = f'_rocketsource_stage_{uuid.uuid4().hex[:12]}'
+    quoted_stage_table = f'"{stage_table}"'
+    column_names = ", ".join(name for name, _ in RESULT_UPSERT_COLUMNS)
+    select_columns = ", ".join(f"src.{name}" for name, _ in RESULT_UPSERT_COLUMNS)
+
+    cur.execute(
+        f"""
+        CREATE TEMP TABLE {quoted_stage_table}
+        AS SELECT {column_names}
+        FROM {full_table_ref}
+        WITH NO DATA
+        """
+    )
+
+    with cur.copy(
+        f"COPY {quoted_stage_table} ({column_names}) FROM STDIN"
+    ) as copy:
+        for row in rows:
+            copy.write_row(_result_row_tuple(row))
+
+    cur.execute(
+        f"""
+        UPDATE {full_table_ref} AS target
+        SET
+            amazon_monthly_sold = src.amazon_monthly_sold,
+            last_updated = src.last_updated
+        FROM {quoted_stage_table} AS src
+        WHERE target.asin = src.asin
+        """
+    )
+
+    cur.execute(
+        f"""
+        INSERT INTO {full_table_ref} (
+            {column_names}
+        )
+        SELECT
+            {select_columns}
+        FROM {quoted_stage_table} AS src
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM {full_table_ref} AS target
+            WHERE target.asin = src.asin
+        )
+        """
+    )
+    return len(rows)
+
+
 def _upsert_results_sql(table_name: str) -> str:
     """Build the common ASIN persistence query used by historical scan writers.
 
@@ -409,20 +534,7 @@ def _upsert_results_sql(table_name: str) -> str:
         WITH updated AS (
             UPDATE {full_table_ref} AS target
             SET
-                status = COALESCE(%(status)s, target.status),
-                product_title = %(product_title)s,
-                ean = %(ean)s,
-                image = %(image)s,
-                us_bb_price = %(us_bb_price)s,
-                package_weight = %(package_weight)s,
-                fba_fee = %(fba_fee)s,
-                referral_fee = %(referral_fee)s,
-                category = %(category)s,
-                brand = %(brand)s,
-                variations = %(variations)s,
                 amazon_monthly_sold = %(amazon_monthly_sold)s,
-                rank_drops_30d = %(rank_drops_30d)s,
-                created_at = COALESCE(%(created_at)s, target.created_at),
                 last_updated = %(last_updated)s
             WHERE target.asin = %(asin)s
             RETURNING target.asin
@@ -515,6 +627,24 @@ def _safe_numeric(value, default: float = 0) -> float:
         return default
 
 
+def _safe_optional_numeric(value) -> float | None:
+    """Return a numeric value when present, otherwise None."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped == "":
+            return None
+        try:
+            return float(stripped)
+        except ValueError:
+            return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _pick_first_value(row_dict: dict, keys: list[str]):
     """Return the first non-empty value for any of the provided field names."""
     for key in keys:
@@ -551,6 +681,7 @@ def _fetch_unscanned_asins(limit: int | None = None, offset: int = 0) -> Dict[st
     scanned_table = table_cfg["scanned_table"]
     full_source_table = table_cfg["full_source_table"]
     full_scanned_table = table_cfg["full_scanned_table"]
+    compare_against_scanned = full_source_table != full_scanned_table
 
     log.info(f"DEBUG: ROCKETSOURCE_SOURCE_SCHEMA = '{source_schema}'")
     log.info(f"DEBUG: ROCKETSOURCE_SOURCE_TABLE = '{source_table}'")
@@ -567,11 +698,6 @@ def _fetch_unscanned_asins(limit: int | None = None, offset: int = 0) -> Dict[st
                     log.error(f"No columns found in source table {source_schema}.{source_table}")
                     return {}
 
-                scanned_columns = _get_table_columns(cur, scanned_schema, scanned_table)
-                if not scanned_columns:
-                    log.error(f"No columns found in scanned table {scanned_schema}.{scanned_table}")
-                    return {}
-
                 asin_col = _find_column(source_columns, ["asin"], ["asin"])
                 status_col = _find_column(source_columns, ["status", "seller", "seller_name", "vendor"])
                 title_col = _find_column(
@@ -580,17 +706,27 @@ def _fetch_unscanned_asins(limit: int | None = None, offset: int = 0) -> Dict[st
                 )
                 ean_col = _find_column(source_columns, ["ean", "ean_code", "upc_ean", "upc", "isbn", "barcode"])
                 created_at_col = _find_column(source_columns, ["created_at", "createdat", "created_on", "created date", "created"])
-                scanned_asin_col = _find_column(scanned_columns, ["asin"], ["asin"])
 
                 if not asin_col:
                     log.error(f"Required ASIN column not found in {source_schema}.{source_table}: {source_columns}")
                     return {}
-                if not scanned_asin_col:
-                    log.error(f"Required ASIN column not found in {scanned_schema}.{scanned_table}: {scanned_columns}")
-                    return {}
+
+                scanned_asin_col = None
+                if compare_against_scanned:
+                    scanned_columns = _get_table_columns(cur, scanned_schema, scanned_table)
+                    if not scanned_columns:
+                        log.error(f"No columns found in scanned table {scanned_schema}.{scanned_table}")
+                        return {}
+                    scanned_asin_col = _find_column(scanned_columns, ["asin"], ["asin"])
+                    if not scanned_asin_col:
+                        log.error(f"Required ASIN column not found in {scanned_schema}.{scanned_table}: {scanned_columns}")
+                        return {}
 
                 log.info(f"Source table: {source_schema}.{source_table}")
-                log.info(f"Already scanned table: {scanned_schema}.{scanned_table}")
+                if compare_against_scanned:
+                    log.info(f"Already scanned table: {scanned_schema}.{scanned_table}")
+                else:
+                    log.info("Scan mode: in-place update from input table without scanned-table comparison")
                 log.info(f"Using columns: ASIN={asin_col}, Status={status_col}, Title={title_col}, EAN={ean_col}, CreatedAt={created_at_col}")
 
                 select_parts = [f'TRIM(CAST(src."{asin_col}" AS TEXT)) AS asin']
@@ -611,18 +747,27 @@ def _fetch_unscanned_asins(limit: int | None = None, offset: int = 0) -> Dict[st
                 else:
                     select_parts.append("NULL AS created_at")
 
-                query = f"""
-                    SELECT DISTINCT ON (TRIM(CAST(src."{asin_col}" AS TEXT)))
-                        {", ".join(select_parts)}
-                    FROM {full_source_table} src
-                    WHERE TRIM(CAST(src."{asin_col}" AS TEXT)) <> ''
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM {full_scanned_table} scanned
-                          WHERE TRIM(CAST(scanned."{scanned_asin_col}" AS TEXT)) = TRIM(CAST(src."{asin_col}" AS TEXT))
-                      )
-                    ORDER BY TRIM(CAST(src."{asin_col}" AS TEXT))
-                """
+                if compare_against_scanned:
+                    query = f"""
+                        SELECT DISTINCT ON (TRIM(CAST(src."{asin_col}" AS TEXT)))
+                            {", ".join(select_parts)}
+                        FROM {full_source_table} src
+                        WHERE TRIM(CAST(src."{asin_col}" AS TEXT)) <> ''
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM {full_scanned_table} scanned
+                              WHERE TRIM(CAST(scanned."{scanned_asin_col}" AS TEXT)) = TRIM(CAST(src."{asin_col}" AS TEXT))
+                          )
+                        ORDER BY TRIM(CAST(src."{asin_col}" AS TEXT))
+                    """
+                else:
+                    query = f"""
+                        SELECT DISTINCT ON (TRIM(CAST(src."{asin_col}" AS TEXT)))
+                            {", ".join(select_parts)}
+                        FROM {full_source_table} src
+                        WHERE TRIM(CAST(src."{asin_col}" AS TEXT)) <> ''
+                        ORDER BY TRIM(CAST(src."{asin_col}" AS TEXT))
+                    """
 
                 params: list[int] = []
                 if limit is not None:
@@ -647,12 +792,49 @@ def _fetch_unscanned_asins(limit: int | None = None, offset: int = 0) -> Dict[st
                         "created_at": str(row[idx["created_at"]]).strip() if row[idx.get("created_at")] else None,
                     }
 
-                log.info(f"Found {len(results)} unscanned distinct ASINs from {source_schema}.{source_table}")
+                if compare_against_scanned:
+                    log.info(f"Found {len(results)} unscanned distinct ASINs from {source_schema}.{source_table}")
+                else:
+                    log.info(f"Found {len(results)} distinct ASINs from {source_schema}.{source_table} for in-place updates")
                 return results
 
     except Exception as e:
-        log.error(f"Error fetching unscanned ASINs from database: {e}")
+        log.error(f"Error fetching ASINs from database: {e}")
         return {}
+
+def count_source_asins() -> int:
+    """Count distinct non-empty ASINs in the configured source table."""
+    db_url = os.getenv("DATABASE_URL")
+    if not db_url:
+        return 0
+
+    table_cfg = _get_table_config()
+    source_schema = table_cfg["source_schema"]
+    source_table = table_cfg["source_table"]
+    full_source_table = table_cfg["full_source_table"]
+
+    try:
+        with psycopg.connect(db_url, connect_timeout=10) as conn:
+            with conn.cursor() as cur:
+                source_columns = _get_table_columns(cur, source_schema, source_table)
+                asin_col = _find_column(source_columns, ["asin"], ["asin"])
+                if not asin_col:
+                    return 0
+
+                cur.execute(
+                    f"""
+                        SELECT COUNT(*)
+                        FROM (
+                            SELECT DISTINCT TRIM(CAST(src."{asin_col}" AS TEXT)) AS asin
+                            FROM {full_source_table} src
+                            WHERE TRIM(CAST(src."{asin_col}" AS TEXT)) <> ''
+                        ) counted
+                    """
+                )
+                return int(cur.fetchone()[0] or 0)
+    except Exception as e:
+        log.error(f"Error counting ASINs in source table: {e}")
+        return 0
 
 def fetch_asins_from_database_table() -> Dict[str, Dict[str, str]]:
     """Fetch ASINs with product info from database table using .env configuration."""
@@ -870,7 +1052,7 @@ def normalize_results_csv(in_path: Path, out_path: Path, asin_to_info: Dict[str,
                     "category": pick(row, ["Category"]),
                     "brand": pick(row, brand_keys),
                     "variations": _safe_numeric(pick(row, variations_keys), 0),
-                    "amazon_monthly_sold": _safe_numeric(pick_amazon_monthly_sold(row), 0),
+                    "amazon_monthly_sold": _safe_numeric((row.get("Amazon Monthly Sold") or "").strip(), 0),
                     "rank_drops_30d": _safe_numeric(pick_sales_rank_drops_30d(row), 0),
                     "created_at": product_info.get("created_at") or created_at,
                     "last_updated": created_at,
@@ -886,11 +1068,8 @@ def normalize_results_csv(in_path: Path, out_path: Path, asin_to_info: Dict[str,
                 w.writerows(batch_rows)
 
 def pick_amazon_monthly_sold(row: dict[str, str]) -> str:
-    """Extract monthly sold only from the RocketSource Amazon Monthly Sold field."""
-    value = row.get("Amazon Monthly Sold")
-    if value is None:
-        return ""
-    return str(value).strip()
+    """Extract the raw Amazon Monthly Sold value from scan fields."""
+    return (row.get("Amazon Monthly Sold") or "").strip()
 
 def pick_sales_rank_drops_30d(row: dict[str, str]) -> str:
     """Extract Sales Rank Drops 30d - use the exact field name from raw data."""
@@ -946,7 +1125,7 @@ def store_results_in_database(csv_path: Path) -> None:
                         category TEXT,
                         brand TEXT,
                         variations NUMERIC NOT NULL DEFAULT 0,
-                        amazon_monthly_sold NUMERIC NOT NULL DEFAULT 0,
+                        amazon_monthly_sold NUMERIC,
                         rank_drops_30d NUMERIC NOT NULL DEFAULT 0,
                         created_at TIMESTAMP,
                         last_updated TIMESTAMP
@@ -1001,7 +1180,7 @@ def execute_batch_insert(cur, table_name: str, batch_data: list[dict]) -> None:
     if not batch_data:
         return
     
-    cur.executemany(_upsert_results_sql(table_name), batch_data)
+    _upsert_results_batch(cur, table_name, batch_data)
 
 def get_progress_from_table() -> int:
     """Get the last processed ASIN count from progress table."""
@@ -1094,10 +1273,11 @@ def update_progress_table(processed_count: int, last_asin: str) -> bool:
 def fetch_asins_from_database_table_with_limit(limit: int, offset: int) -> Dict[str, Dict[str, str]]:
     """Fetch ASINs from database table with limit and offset for progress tracking."""
     table_cfg = _get_table_config()
-    log.info(
-        f"Fetching up to {limit:,} unscanned ASINs from "
-        f"{table_cfg['source_schema']}.{table_cfg['source_table']} with offset {offset:,}"
-    )
+    source_ref = f"{table_cfg['source_schema']}.{table_cfg['source_table']}"
+    if table_cfg["full_source_table"] == table_cfg["full_scanned_table"]:
+        log.info(f"Fetching up to {limit:,} ASINs from {source_ref} with offset {offset:,} for in-place updates")
+    else:
+        log.info(f"Fetching up to {limit:,} unscanned ASINs from {source_ref} with offset {offset:,}")
     return _fetch_unscanned_asins(limit=limit, offset=offset)
 
     db_url = os.getenv("DATABASE_URL")
@@ -1206,7 +1386,7 @@ def fetch_asins_from_database_table_with_limit(limit: int, offset: int) -> Dict[
         return {}
 
 def run_cron_mode(cfg, cron_batch_size: int) -> int:
-    """Run in cron mode - process exactly 50k ASINs per run and stop."""
+    """Run in cron mode - process up to the configured ASIN count per run and stop."""
     try:
         table_cfg = _get_table_config()
 
@@ -1236,6 +1416,8 @@ def run_cron_mode(cfg, cron_batch_size: int) -> int:
         
         log.info(f"✅ Output table {full_output_table} is ready for use")
         
+        total_asins = count_source_asins()
+
         # Get progress from progress table
         processed_count = get_progress_from_table()
         
@@ -1243,10 +1425,13 @@ def run_cron_mode(cfg, cron_batch_size: int) -> int:
         log.info(f"📥 Fetching {cron_batch_size:,} ASINs from offset {processed_count:,}")
         asin_to_info = fetch_asins_from_database_table_with_limit(cron_batch_size, processed_count)
         if not asin_to_info:
-            log.info(
-                f"All ASINs in {table_cfg['full_source_table']} are already present in "
-                f"{table_cfg['full_scanned_table']}."
-            )
+            if table_cfg["full_source_table"] == table_cfg["full_scanned_table"]:
+                log.info(f"No ASINs found in {table_cfg['full_source_table']} for in-place updates.")
+            else:
+                log.info(
+                    f"All ASINs in {table_cfg['full_source_table']} are already present in "
+                    f"{table_cfg['full_scanned_table']}."
+                )
             log.info("CRON JOB COMPLETED SUCCESSFULLY - No more ASINs to process")
             return 0
         
@@ -1270,28 +1455,46 @@ def run_cron_mode(cfg, cron_batch_size: int) -> int:
             asin_to_info = {asin: asin_to_info[asin] for asin in truncated_asins}
             log.warning(f"📋 Final count: {len(asin_to_info):,} ASINs")
         
-        # Process ASINs in one scan for cron mode
+        # Process the selected ASINs in smaller internal batches for RocketSource.
         scan_timeout = int(os.getenv("ROCKETSOURCE_SCAN_TIMEOUT", "3600"))
+        batch_size = int(os.getenv("ROCKETSOURCE_BATCH_SIZE", "100"))
         
-        log.info(f"🚀 Starting cron scan ({len(asin_to_info):,} ASINs)")
-        
-        # Process this scan using memory-based approach
-        success, error = run_scan_from_memory(list(asin_to_info.keys()), asin_to_info, full_output_table, cfg, scan_timeout, 1)
-        
-        # Update progress table if successful
-        if success:
-            last_asin = list(asin_to_info.keys())[-1] if asin_to_info else ""
-            new_processed_count = processed_count + len(asin_to_info)
-            update_progress_table(new_processed_count, last_asin)
+        log.info(f"🚀 Starting cron scan ({len(asin_to_info):,} ASINs across internal batches of {batch_size})")
+
+        selected_asins = list(asin_to_info.keys())
+        selected_batches = [selected_asins[i:i + batch_size] for i in range(0, len(selected_asins), batch_size)]
+        processed_this_run = 0
+        success = True
+        error = ""
+
+        for internal_batch_id, batch in enumerate(selected_batches, 1):
+            success_count, error_count, total_processed, _ = process_batch_asins(
+                batch,
+                asin_to_info,
+                full_output_table,
+                cfg,
+                os.getenv("DATABASE_URL"),
+                scan_timeout,
+                internal_batch_id,
+            )
+
+            if error_count > 0 or success_count < len(batch):
+                success = False
+                error = f"Batch {internal_batch_id} failed (success={success_count}, errors={error_count}, size={len(batch)})"
+                log.error(error)
+                break
+
+            processed_this_run += len(batch)
+            update_progress_table(processed_count + processed_this_run, batch[-1])
         
         # Final progress report
         final_processed = get_progress_from_table()
-        remaining = max(0, 403000 - final_processed)
+        remaining = max(0, total_asins - final_processed)
         runs_left = (remaining + cron_batch_size - 1) // cron_batch_size  # Ceiling division
         
         log.info(f"🎯 CRON RUN COMPLETE:")
         if success:
-            log.info(f"  ✅ Processed this run: {len(asin_to_info):,} ASINs")
+            log.info(f"  ✅ Processed this run: {processed_this_run:,} ASINs")
             log.info(f"  📍 Total processed: {final_processed:,} ASINs")
             log.info(f"  📊 Remaining: {remaining:,} ASINs")
             log.info(f"  🔄 Estimated runs left: {runs_left}")
@@ -1375,10 +1578,13 @@ def main():
         asins = sorted(asin_to_info.keys())
         if not asins:
             table_cfg = _get_table_config()
-            log.info(
-                f"All ASINs in {table_cfg['full_source_table']} are already present in "
-                f"{table_cfg['full_scanned_table']}."
-            )
+            if table_cfg["full_source_table"] == table_cfg["full_scanned_table"]:
+                log.info(f"No ASINs found in {table_cfg['full_source_table']} for in-place updates.")
+            else:
+                log.info(
+                    f"All ASINs in {table_cfg['full_source_table']} are already present in "
+                    f"{table_cfg['full_scanned_table']}."
+                )
             return 0
         
         if not asins:
@@ -1584,7 +1790,7 @@ def ensure_output_table_exists(table_name: str) -> None:
                         category TEXT,
                         brand TEXT,
                         variations NUMERIC NOT NULL DEFAULT 0,
-                        amazon_monthly_sold NUMERIC NOT NULL DEFAULT 0,
+                        amazon_monthly_sold NUMERIC,
                         rank_drops_30d NUMERIC NOT NULL DEFAULT 0,
                         created_at TIMESTAMP,
                         last_updated TIMESTAMP
@@ -1621,7 +1827,7 @@ def align_output_table_schema(table_name: str) -> None:
         'ADD COLUMN IF NOT EXISTS category TEXT',
         'ADD COLUMN IF NOT EXISTS brand TEXT',
         'ADD COLUMN IF NOT EXISTS variations NUMERIC NOT NULL DEFAULT 0',
-        'ADD COLUMN IF NOT EXISTS amazon_monthly_sold NUMERIC NOT NULL DEFAULT 0',
+        'ADD COLUMN IF NOT EXISTS amazon_monthly_sold NUMERIC',
         'ADD COLUMN IF NOT EXISTS rank_drops_30d NUMERIC NOT NULL DEFAULT 0',
         'ADD COLUMN IF NOT EXISTS created_at TIMESTAMP',
         'ADD COLUMN IF NOT EXISTS last_updated TIMESTAMP',
@@ -1633,6 +1839,8 @@ def align_output_table_schema(table_name: str) -> None:
             with conn.cursor() as cur:
                 for stmt in alter_statements:
                     cur.execute(f'ALTER TABLE "{schema}"."{actual_table}" {stmt}')
+                cur.execute(f'ALTER TABLE "{schema}"."{actual_table}" ALTER COLUMN amazon_monthly_sold DROP NOT NULL')
+                cur.execute(f'ALTER TABLE "{schema}"."{actual_table}" ALTER COLUMN amazon_monthly_sold DROP DEFAULT')
     except Exception as e:
         log.error(f"Error aligning output table schema for {table_name}: {e}")
         raise
@@ -1724,7 +1932,7 @@ def store_single_asin_result(table_name: str, values: dict) -> bool:
         with psycopg.connect(db_url, connect_timeout=10) as conn:
             conn.autocommit = False  # Ensure autocommit is False for transaction control
             with conn.cursor() as cur:
-                cur.execute(_upsert_results_sql(table_name), values)
+                _upsert_results_batch(cur, table_name, [values])
                 conn.commit()  # Explicit commit
                 return True
                 
